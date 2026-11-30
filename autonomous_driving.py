@@ -54,7 +54,8 @@ class AutonomousDrivingNode(Node):
         self.scan_uninitialized = True
         self.sign_lbl = SIGN_EMPTY
         self.sign_reads = [0, 0, 0, 0]
-        self.sign_max = SIGN_EMPTY
+        self.sign_max = 0
+        self.counter_no_signal = 0
 
         self.road_following_vel = Twist()
         self.vel_msg = Twist()
@@ -171,17 +172,20 @@ class AutonomousDrivingNode(Node):
          
         # TODO
         th = 125 # when to girar
-        yaw_th = m.pi/4 # when to dejar de action
+        yaw_th = m.pi/3 # when to dejar de action
 
         # ------------------ BUFFER DE SIGNALS ------------------ 
 
         if self.sign_lbl == SIGN_EMPTY:         # no hay signal
             if self.sign_reads != [0, 0, 0, 0]: # recien pasada una signal 
+                self.counter_no_signal +=1
                 self.yaw_prev = self.pose[2]
-                self.sign_max = np.argmax(self.sign_reads) # signal con mayor conteo
-                self.sign_reads = [0, 0, 0, 0] # vaciar lista de lecturas de signals
+                if self.counter_no_signal > 3: # evitar que perdidas de signal alteren el comportamiento
+                    if (sum(self.sign_reads)) >10: # minimo de lecturas para evitar lecturas fugaces
+                        self.sign_max = np.argmax(self.sign_reads) # signal con mayor conteo
+                    self.sign_reads = [0, 0, 0, 0] # vaciar lista de lecturas de signals  
         elif self.sign_lbl != SIGN_EMPTY:
-
+            self.counter_no_signal = 0
             self.sign_reads[self.sign_lbl] += 1 # sumar uno en la posicion correspondiente a la signal
 
         # ------------------ ACTION TAKING ------------------
@@ -196,20 +200,22 @@ class AutonomousDrivingNode(Node):
         if cv_image is not None:
             self.yaw_post = float(abs(self.pose[2] - self.yaw_prev))
             if self.sign_max == SIGN_LEFT and self.yaw_post < yaw_th :
-                max_vec = self.img2vec(cv_image, "right")
+                max_vec = self.img2vec(cv_image, "left")
+                self.get_logger().info(f"Mean vec  {max_vec}")
                 
                 if max_vec<th:
-                    self.vel_msg.angular.z  = 0.7
+                    self.vel_msg.angular.z  = 0.3
                     self.vel_msg.linear.x = 0.1
-                    # self.get_logger().info(f"Deberia girar izda | max vec {max_vec}  | giro {self.vel_msg.angular.z}")
+                    self.get_logger().info(f"Deberia girar izda | max vec {max_vec}")
 
             elif self.sign_max == SIGN_RIGHT and self.yaw_post < yaw_th:
                 max_vec = self.img2vec(cv_image, "right")
+                self.get_logger().info(f"Mean vec  {max_vec}")
                 
                 if max_vec<th:
-                    self.vel_msg.angular.z  = -0.7
+                    self.vel_msg.angular.z  = -0.3
                     self.vel_msg.linear.x = 0.1
-                    # self.get_logger().info(f"Deberia girar dere | max vec {max_vec} | giro {self.vel_msg.angular.z}")
+                    self.get_logger().info(f"Deberia girar dere | max vec {max_vec}")
             
             elif self.sign_max == SIGN_STOP :
                 None
@@ -221,7 +227,7 @@ class AutonomousDrivingNode(Node):
             if self.yaw_post >= yaw_th:
                 self.sign_max = 0
 
-        # self.get_logger().info(f"Lista de signals: {self.sign_reads}")
+        self.get_logger().info(f"Lista de signals: {self.sign_reads}")
         self.get_logger().info("="*50)
         self.get_logger().info(f"Max signal: {self.sign_max}")
         self.get_logger().info("="*50)
@@ -240,10 +246,10 @@ class AutonomousDrivingNode(Node):
 
         # Analizar únicamente el lateral correspondiente
         if side == "left":
-            img = img[:, :25]
+            img = img[:, :45]
 
         elif side == "right":
-            img = img[:, -25:]
+            img = img[:, -45:]
 
         else:
             raise ValueError("side debe ser 'left' o 'right'")
@@ -270,7 +276,7 @@ class AutonomousDrivingNode(Node):
 
         max_vec = vec.max()
 
-        return max_vec
+        return np.mean(vec)
 
 # -------------------------
 def main(args=None):
