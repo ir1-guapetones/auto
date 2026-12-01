@@ -70,8 +70,8 @@ class AutonomousDrivingNode(Node):
         self.no_sign_counts = 0
 
         # Medir desplazamiento
-        self.pos_pre = None
-        self.pos_ost = None
+        self.pos_prev = None
+        self.pos_post = None
 
         # Medir giro
         self.yaw_prev = None
@@ -106,7 +106,7 @@ class AutonomousDrivingNode(Node):
         self.pose[0] = msg.pose.pose.position.x
         self.pose[1] = msg.pose.pose.position.y
         self.pose[2] = yaw
-        self.get_logger().info(f"Odom Pose -> X: {self.pose[0]:.2f}, Y: {self.pose[1]:.2f}, Yaw: {m.degrees(self.pose[2]):.2f} deg")
+        #self.get_logger().info(f"Odom Pose -> X: {self.pose[0]:.2f}, Y: {self.pose[1]:.2f}, Yaw: {m.degrees(self.pose[2]):.2f} deg")
 
     def lidar_callback(self, msg):            
         self.scan = msg.ranges
@@ -144,7 +144,7 @@ class AutonomousDrivingNode(Node):
 
 
             # Print scan len for debugging, remove later
-            self.get_logger().info(f"Lidar Front Scan Length: {len(self.front_scan)}")
+            #self.get_logger().info(f"Lidar Front Scan Length: {len(self.front_scan)}")
 
 
     def traffic_signs_callback(self, msg):
@@ -157,7 +157,7 @@ class AutonomousDrivingNode(Node):
             self.sign_lbl = SIGN_EMPTY
 
         # Print detected sign label for debugging, remove later
-        self.get_logger().info(f"Detected Traffic Sign Label: {self.sign_lbl}")
+        #self.get_logger().info(f"Detected Traffic Sign Label: {self.sign_lbl}")
 
 
     def ground_image_callback(self, msg):
@@ -167,9 +167,9 @@ class AutonomousDrivingNode(Node):
         image_width = cv_image.shape[1]
         image_height = cv_image.shape[0]
         # Print image information, remove later
-        self.get_logger().info(f"Image width (columns): {image_width}, Image height (rows): {image_height}")
+        #self.get_logger().info(f"Image width (columns): {image_width}, Image height (rows): {image_height}")
         # Print pixel info, remove later
-        self.get_logger().info(f"Pixel info: {cv_image[image_width//2, image_height//2]}")
+        #self.get_logger().info(f"Pixel info: {cv_image[image_width//2, image_height//2]}")
 
         # Display the image for debugging
         # cv2.imshow("Ground Image", cv_image)
@@ -178,13 +178,13 @@ class AutonomousDrivingNode(Node):
     def follow_road_callback(self, msg):
         self.road_following_vel = msg
         # Print received velocity for debugging, remove later
-        self.get_logger().info(f"Received Road Following Velocity -> Linear: {msg.linear.x:.2f}, Angular: {msg.angular.z:.2f}")
+        #self.get_logger().info(f"Received Road Following Velocity -> Linear: {msg.linear.x:.2f}, Angular: {msg.angular.z:.2f}")
 
     def subsumption_architecture(self):
         # ------------------ PARAMS  ------------------
-        n = 5   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
-        m = 0.2 # Num en metros de dif entre dejar de ver signal y action take moment
-        r = 0.8 # Num en rads de dif entre empezar un giro y terminar un giro
+        n_th = 15   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
+        dist_th = 0.5 # Num en metros de dif entre dejar de ver signal y action take moment
+        turn_th = 0.8 # Num en rads de dif entre empezar un giro y terminar un giro
 
 
         # ------------------ ESTADOS ------------------
@@ -227,7 +227,7 @@ class AutonomousDrivingNode(Node):
                 self.no_sign_counts += 1
 
             # Trigger de cambio de estado
-            if self.no_sign_counts > n:
+            if self.no_sign_counts > n_th:
                 self.state = 2
                 self.get_logger().info(f"Cambio a estado {self.state}")
                 # Guardo action a realizar
@@ -245,18 +245,21 @@ class AutonomousDrivingNode(Node):
             
             
             # Guardo pos initial solo una vez
-            if self.pos_pre == None: self.pos_pre = self.pose[0], self.pose[1]
+            if self.pos_prev == None: self.pos_prev = self.pose[0], self.pose[1]
             
             # Guardo pos del robot en cada momento
             self.pos_post = self.pose[0], self.pose[1]
 
             # Calculo de distancia
-            dist = abs(m.sqrt((self.pos_pre[0] - self.pos_post[0])**2 + (self.pos_pre[1] - self.pos_post[1])))
+            dist = abs(m.sqrt((self.pos_prev[0] - self.pos_post[0])**2 + (self.pos_prev[1] - self.pos_post[1])))
 
             # Trigger de cambio de estado
-            if dist > m:
+            if dist > dist_th:
                 self.state = 3
                 self.get_logger().info(f"Cambio a estado {self.state}")
+                # Reset variables
+                self.pos_prev= None
+                self.pos_post = None
 
 
 
@@ -268,7 +271,7 @@ class AutonomousDrivingNode(Node):
                 if self.yaw_prev == None: self.yaw_prev = self.pose[2]
 
                 # Guardar giro del robot en cada momento
-                self.yaw_prev = self.pose[2]
+                self.yaw_post = self.pose[2]
 
                 # Girar izda
                 self.vel_msg.angular.z = 0.35
@@ -280,7 +283,7 @@ class AutonomousDrivingNode(Node):
                 if self.yaw_prev == None: self.yaw_prev = self.pose[2]
 
                 # Guardar giro del robot en cada momento
-                self.yaw_prev = self.pose[2]
+                self.yaw_post = self.pose[2]
 
                 # Girar dere
                 self.vel_msg.angular.z = -0.35
@@ -294,19 +297,22 @@ class AutonomousDrivingNode(Node):
                 self.get_logger().info("Stop")
 
                 # Contar duracion de stop
-                self.self.stop += 1
+                self.stop += 1
                 if self.stop > 50:
                     # Despues de stop, girar dere
                     self.sign_max == SIGN_RIGHT
                     # Reset counter stop
                     self.stop = 0
 
-            turn = self.yaw_prev - self.yaw_post
+            turn = abs(m.atan2(m.sin(self.yaw_post - self.yaw_prev), m.cos(self.yaw_post - self.yaw_prev)))
             
             # Trigger de cambio
-            if turn > r:
+            if turn > turn_th:
                 self.state = 0
                 self.get_logger().info(f"Cambio a estado {self.state}")
+                self.yaw_prev = None
+                self.yaw_post = None
+                
 
 
         # Publish the final velocity command
