@@ -66,8 +66,12 @@ class AutonomousDrivingNode(Node):
 
         # odom for action terminating
         self.yaw_prev = 0.0
-        self.yaw_post = None
+        self.yaw_post = 0.0
 
+        # Estado del giro
+        self.counter_giro = 0   # frames seguidos con max_vec < th
+        self.girando = False    # True una vez empezada la curva
+        self.counter_stop = 0   # ticks que llevamos parados en STOP
 
         # Subscribers
         road_ground_sub = self.create_subscription(Image, road_perception_ground_topic, self.ground_image_callback, 10)
@@ -86,7 +90,7 @@ class AutonomousDrivingNode(Node):
         self.get_logger().info(f">>>> Self Driving Node initialized <<<<")
 
     ##################################### Callbacks #####################################
-        
+
     def odom_callback(self, msg):
         q = msg.pose.pose.orientation
         quaternion = [q.x, q.y, q.z, q.w]
@@ -95,10 +99,8 @@ class AutonomousDrivingNode(Node):
         self.pose[0] = msg.pose.pose.position.x
         self.pose[1] = msg.pose.pose.position.y
         self.pose[2] = yaw
-        # useful for action terminating, salir de curva
-        # self.get_logger().info(f"Odom Pose -> X: {self.pose[0]:.2f}, Y: {self.pose[1]:.2f}, Yaw: {m.degrees(self.pose[2]):.2f} deg")
 
-    def lidar_callback(self, msg):            
+    def lidar_callback(self, msg):
         self.scan = msg.ranges
         if self.scan_uninitialized:
             self.scan_count = len(msg.ranges)
@@ -108,88 +110,68 @@ class AutonomousDrivingNode(Node):
             self.laser_Q1 = self.scan_mid//2
             self.laser_Q2 = self.scan_mid
             self.laser_Q3 = self.scan_mid//2 + self.scan_mid
-            # self.get_logger().info("\n Laser info: \n \t > max_range: %.2f \n \t > scan_count: %d \n \t > anglemin: %.2f \n \t > angleinc: %.5f"%(scan_msg.range_max, self.scan_count, scan_msg.angle_min, scan_msg.angle_increment))
             # Compute bearings
             self.bearings = []
             for i in range(0, self.scan_count):
                 angle = msg.angle_min + msg.angle_increment*i
                 self.bearings.append(angle)
             self.scan_uninitialized = False
-        
+
         if not self.scan_uninitialized:
-            # Replace infinity values with max_range 
+            # Replace infinity values with max_range
             self.scan = [x if x < self.max_range else self.max_range for x in msg.ranges]
-            
-            # Reorganize scan indexes to make it easier to work with. 
+
+            # Reorganize scan indexes to make it easier to work with.
             # 0 index corresponds to the back side of the robot for both, scan and bearings
             if self.lidar_type == "s2":
                 self.scan = [self.scan[i - self.scan_mid] for i in range(self.scan_count)]
             if self.lidar_type == "a1":
                 self.scan = [self.scan[self.scan_mid-i] for i in range(self.scan_count)]
-            
+
             # Filter scan to front only (180 degrees)
-    
+            self.front_scan = []    # FIX: vaciar antes, si no crece sin limite
             for i in range(self.laser_Q1, self.laser_Q3):
                 self.front_scan.append(self.scan[i])
 
-
-            # Print scan len for debugging, remove later
-            # self.get_logger().info(f"Lidar Front Scan Length: {len(self.front_scan)}")
-
-
     def traffic_signs_callback(self, msg):
 
-        # Get the signal with the largest BBox 
+        # Get the signal with the largest BBox
         if msg.signs:
             max_sign = max(msg.signs, key=lambda s: s.bbox.size_x * s.bbox.size_y)
             self.sign_lbl = int(max_sign.class_num)
         else:
             self.sign_lbl = SIGN_EMPTY
 
-        # Print detected sign label for debugging, remove later
-        # self.get_logger().info(f"Detected Traffic Sign Label: {self.sign_lbl}")
-
-
     def ground_image_callback(self, msg):
-        
-        # Convert ROS Image message to OpenCV image
         self.ground_image = msg
-        # Print image information, remove later
-        # self.get_logger().info(f"Image width (columns): {image_width}, Image height (rows): {image_height}")
-        # Print pixel info, remove later
-        # self.get_logger().info(f"Pixel info: {cv_image[image_width//2, image_height//2]}")
-
-        # Display the image for debugging
-        # cv2.imshow("Ground Image", cv_image)
-        # cv2.waitKey(1)
 
     def follow_road_callback(self, msg):
         self.road_following_vel = msg
-        # Print received velocity for debugging, remove later
-        # self.get_logger().info(f"Received Road Following Velocity -> Linear: {msg.linear.x:.2f}, Angular: {msg.angular.z:.2f}")
 
     def subsumption_architecture(self):
-         
-        # TODO
-        th = 125 # when to girar
-        yaw_th = m.pi/3 # when to dejar de action
 
-        # ------------------ BUFFER DE SIGNALS ------------------ 
+        th = 125            # cuando girar
+        yaw_th = m.pi/2.5     # cuando dejar de girar
+        n_confirm = 3       # frames seguidos para confirmar que la carretera se acaba
+
+        # ------------------ BUFFER DE SIGNALS ------------------
 
         if self.sign_lbl == SIGN_EMPTY:         # no hay signal
-            if self.sign_reads != [0, 0, 0, 0]: # recien pasada una signal 
-                self.counter_no_signal +=1
-                self.yaw_prev = self.pose[2]
+            if self.sign_reads != [0, 0, 0, 0]: # recien pasada una signal
+                self.counter_no_signal += 1
                 if self.counter_no_signal > 3: # evitar que perdidas de signal alteren el comportamiento
-                    if (sum(self.sign_reads)) >10: # minimo de lecturas para evitar lecturas fugaces
-                        self.sign_max = np.argmax(self.sign_reads) # signal con mayor conteo
-                    self.sign_reads = [0, 0, 0, 0] # vaciar lista de lecturas de signals  
+                    if (sum(self.sign_reads)) > 10: # minimo de lecturas para evitar lecturas fugaces
+                        self.sign_max = int(np.argmax(self.sign_reads)) # signal con mayor conteo
+                        self.counter_giro = 0
+                        self.girando = False
+                        self.counter_stop = 0
+                    self.sign_reads = [0, 0, 0, 0] # vaciar lista de lecturas de signals
         elif self.sign_lbl != SIGN_EMPTY:
             self.counter_no_signal = 0
             self.sign_reads[self.sign_lbl] += 1 # sumar uno en la posicion correspondiente a la signal
 
         # ------------------ ACTION TAKING ------------------
-        
+
         cv_image = None
 
         if self.ground_image is not None:
@@ -198,39 +180,89 @@ class AutonomousDrivingNode(Node):
             )
 
         if cv_image is not None:
-            self.yaw_post = float(abs(self.pose[2] - self.yaw_prev))
-            if self.sign_max == SIGN_LEFT and self.yaw_post < yaw_th :
-                max_vec = self.img2vec(cv_image, "left")
-                self.get_logger().info(f"Mean vec  {max_vec}")
-                
-                if max_vec<th:
-                    self.vel_msg.angular.z  = 0.3
-                    self.vel_msg.linear.x = 0.1
-                    self.get_logger().info(f"Deberia girar izda | max vec {max_vec}")
 
-            elif self.sign_max == SIGN_RIGHT and self.yaw_post < yaw_th:
-                max_vec = self.img2vec(cv_image, "right")
-                self.get_logger().info(f"Mean vec  {max_vec}")
-                
-                if max_vec<th:
-                    self.vel_msg.angular.z  = -0.3
+            # yaw girado desde que EMPEZO el giro (con wrap en +-pi).
+            # Antes de girar vale 0, asi no depende de un yaw_prev viejo.
+            if self.girando:
+                d = self.pose[2] - self.yaw_prev
+                self.yaw_post = abs(m.atan2(m.sin(d), m.cos(d)))
+            else:
+                self.yaw_post = 0.0
+
+            if self.sign_max == SIGN_LEFT:
+                if not self.girando:
+                    max_vec = self.img2vec(cv_image, "left")
+                    self.get_logger().info(f"Max vec  {max_vec}")
+
+                    # exigir varios frames seguidos (evita giros por lecturas fugaces)
+                    if max_vec < th:
+                        self.counter_giro += 1
+                    else:
+                        self.counter_giro = 0
+
+                    if self.counter_giro >= n_confirm:
+                        self.girando = True
+                        self.yaw_prev = self.pose[2]    # yaw medido desde el inicio de la curva
+
+                if self.girando:
+                    self.vel_msg.angular.z = 0.35
                     self.vel_msg.linear.x = 0.1
-                    self.get_logger().info(f"Deberia girar dere | max vec {max_vec}")
-            
-            elif self.sign_max == SIGN_STOP :
-                None
-                
+                    self.get_logger().info("Girando izda")
+                else: # he detectado la signal pero todavia no le toca girar (hueco signal-curva)
+                    self.vel_msg.linear.x = self.road_following_vel.linear.x
+                    self.vel_msg.angular.z = self.road_following_vel.angular.z
+
+            elif self.sign_max == SIGN_RIGHT:
+                if not self.girando:
+                    max_vec = self.img2vec(cv_image, "right")
+                    self.get_logger().info(f"Max vec  {max_vec}")
+
+                    if max_vec < th:
+                        self.counter_giro += 1
+                    else:
+                        self.counter_giro = 0
+
+                    if self.counter_giro >= n_confirm:
+                        self.girando = True
+                        self.yaw_prev = self.pose[2]
+
+                if self.girando:
+                    self.vel_msg.angular.z = -0.35
+                    self.vel_msg.linear.x = 0.1
+                    self.get_logger().info("Girando dere")
+                else:
+                    self.vel_msg.linear.x = self.road_following_vel.linear.x
+                    self.vel_msg.angular.z = self.road_following_vel.angular.z
+
+            elif self.sign_max == SIGN_STOP:
+                max_vec = self.img2vec(cv_image, "right")
+                if max_vec < th:
+                    self.counter_giro += 1
+                else:
+                    self.counter_giro = 0 
+                # usar logica de cuando girar para acercarse mas a la interseccion 
+
+                if self.counter_giro >= n_confirm:
+                    self.vel_msg.linear.x = 0.0
+                    self.vel_msg.angular.z = 0.0
+                    self.counter_stop += 1
+                    if self.counter_stop > 50:      # 5 s parado (timer a 10 Hz), luego seguir
+                        self.sign_max = 0
+                        self.counter_stop = 0
+                        # self.vel_msg.angular.z = -0.35
+                        # self.vel_msg.linear.x = 0.1 
+
             else:
                 self.vel_msg.linear.x = self.road_following_vel.linear.x
                 self.vel_msg.angular.z = self.road_following_vel.angular.z
-            
-            if self.yaw_post >= yaw_th:
-                self.sign_max = 0
 
-        self.get_logger().info(f"Lista de signals: {self.sign_reads}")
-        self.get_logger().info("="*50)
-        self.get_logger().info(f"Max signal: {self.sign_max}")
-        self.get_logger().info("="*50)
+            # curva completada: reset
+            if self.girando and self.yaw_post >= yaw_th:
+                self.sign_max = 0
+                self.girando = False
+                self.counter_giro = 0
+
+        self.get_logger().info(f"Lista de signals: {self.sign_reads} | Max signal: {self.sign_max} | girando: {self.girando}")
         # Publish the final velocity command
         self.vel_pub.publish(self.vel_msg)
 
@@ -240,11 +272,11 @@ class AutonomousDrivingNode(Node):
 
         height, width = img.shape[:2]
 
-        # Eliminar los últimos 30 píxeles inferiores,
+        # Eliminar los ultimos 30 pixeles inferiores,
         # igual que en RoadFollowingNode
         img = img[:height-30, :]
 
-        # Analizar únicamente el lateral correspondiente
+        # Analizar unicamente el lateral correspondiente
         if side == "left":
             img = img[:, :45]
 
@@ -254,29 +286,32 @@ class AutonomousDrivingNode(Node):
         else:
             raise ValueError("side debe ser 'left' o 'right'")
 
-        # Detectar píxeles negros
+        # Detectar pixeles negros
         mask = (img == 0)
+
+        # FIX: signal tapando la camara -> fila de abajo casi toda negra.
+        # Frame no fiable: devolvemos un valor alto para que NO cuente como fin de carretera.
+        if mask[-1, :].mean() > 0.8:
+            return 999
 
         # Buscar desde abajo hacia arriba
         rev_mask = mask[::-1, :]
 
-        # Columnas que contienen píxeles negros
+        # Columnas que contienen pixeles negros
         valid = rev_mask.any(axis=0)
 
-        # Posición vertical del primer píxel negro
+        # FIX: sin pixeles negros no es fin de carretera (antes devolvia -1 y disparaba el giro)
+        if not np.any(valid):
+            return 999
+
+        # Posicion vertical del primer pixel negro
         rows = img.shape[0] - 1 - np.argmax(rev_mask, axis=0)
 
-        # Inicializar vector
-        vec = np.full(img.shape[1], -1, dtype=int)
+        # Solo columnas validas (antes los -1 contaminaban la media)
+        vec = np.abs(240 - rows[valid])
 
-        vec[valid] = np.abs(240 - rows[valid])
-
-        if not np.any(valid):
-            return -1
-
-        max_vec = vec.max()
-
-        return np.mean(vec)
+        # FIX: max, igual que en road_following (antes np.mean)
+        return vec.max()
 
 # -------------------------
 def main(args=None):
