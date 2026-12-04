@@ -208,11 +208,11 @@ class AutonomousDrivingNode(Node):
         # ------------------ PARAMS  ------------------
         n_th = 10   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
         dist_th = 0.2 # Num en metros de dif entre dejar de ver signal y action take moment
-        turn_th = 1.0 # Num en rads de dif entre empezar un giro y terminar un giro
+        turn_th = 1.2 # Num en rads de dif entre empezar un giro y terminar un giro
         slope_th = 0.15 # Pendiente maxima (en valor absoluto) para considerar la recta horizontal
-        height_th = 123 # Umbral (px) de altura de la recta: por debajo, el borde esta cerca
+        height_th = 119 # Umbral (px) de altura de la recta: por debajo, el borde esta cerca
         error_th = 8 # Error maximo (px) del ajuste: descarta puntos que no forman una recta
-        min_points = 8 # Num minimo de puntos para fiarse de la regresion (hay pocos en el cruce)
+        min_points = 5 # Num minimo de puntos para fiarse de la regresion (hay pocos en el cruce)
         dist_max = 0.3 # Seguridad: si odom recorre esto sin ver hueco, actuar igualmente
 
 
@@ -287,7 +287,7 @@ class AutonomousDrivingNode(Node):
                 cols, heights = self.points_left
             else:
                 cols, heights = self.points_right
-            if self.sign_max in (SIGN_LEFT, SIGN_RIGHT, SIGN_STOP):
+            if self.sign_max in (SIGN_LEFT, SIGN_RIGHT):
                 line_close = False
                 if len(cols) >= min_points:
                     # Regresion lineal: altura = slope * columna + intercept
@@ -305,6 +305,12 @@ class AutonomousDrivingNode(Node):
             else:
                 take_action = dist > dist_th
 
+            if self.sign_max == SIGN_STOP:
+                take_action = dist > 0.15
+                if take_action:
+                    self.get_logger().info("Trigger por dist_max, STOP")   
+
+                
             # Trigger de cambio de estado
             if take_action:
                 self.state = 3
