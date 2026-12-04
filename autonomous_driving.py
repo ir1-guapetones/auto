@@ -80,6 +80,11 @@ class AutonomousDrivingNode(Node):
         # Contar tiempo en el stop
         self.stop = 0
 
+        # Espacio libre (estilo road_following) en cada lado de la imagen ground
+        # Puntos (columnas, alturas) del primer pixel negro en las columnas extremas de cada lado
+        self.points_left = (np.array([]), np.array([]))
+        self.points_right = (np.array([]), np.array([]))
+
         # Subscribers
         road_ground_sub = self.create_subscription(Image, road_perception_ground_topic, self.ground_image_callback, 10)
         road_following_vel_sub = self.create_subscription(Twist, road_follow_velocity_topic, self.follow_road_callback, 10)
@@ -171,9 +176,28 @@ class AutonomousDrivingNode(Node):
         # Print pixel info, remove later
         #self.get_logger().info(f"Pixel info: {cv_image[image_width//2, image_height//2]}")
 
-        # Display the image for debugging
-        # cv2.imshow("Ground Image", cv_image)
-        # cv2.waitKey(1)
+        # Espacio libre en cada lado: misma idea que road_following, sobre ROI pequeña
+        bottom = 30                      # filas ignoradas abajo (como road_following)
+        side_w = image_width // 8        # ancho ROI lateral (estrecho: en el cruce se ve muy poco pasillo)
+        margin = 5
+        left_roi = cv_image[:image_height - bottom, margin:side_w]
+        right_roi = cv_image[:image_height - bottom, image_width - side_w:image_width - margin]
+        self.points_left = self.free_space(left_roi, bottom)
+        self.points_right = self.free_space(right_roi, bottom)
+
+    def free_space(self, roi, bottom):
+        """Distancia (px, desde borde inferior de la imagen) hasta el primer pixel negro
+        subiendo por cada columna del ROI. Devuelve (columnas, distancias) solo de las
+        columnas en las que se ve un borde, para ajustar la regresion lineal."""
+        rev_mask = (roi == 0)[::-1, :]
+        has_black = rev_mask.any(axis=0)
+        first_black = np.argmax(rev_mask, axis=0)
+        dist = first_black + bottom + 1
+        # columna sin negro: libre entero (no hay borde que ajustar, se descarta)
+        # columna negra ya en la primera fila: estamos fuera de la carretera, se descarta
+        # (si no, daria una recta plana y muy baja = falso positivo)
+        valid = has_black & (first_black > 0)
+        return np.flatnonzero(valid), dist[valid]
 
     def follow_road_callback(self, msg):
         self.road_following_vel = msg
@@ -182,9 +206,14 @@ class AutonomousDrivingNode(Node):
 
     def subsumption_architecture(self):
         # ------------------ PARAMS  ------------------
-        n_th = 15   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
-        dist_th = 0.5 # Num en metros de dif entre dejar de ver signal y action take moment
-        turn_th = 0.8 # Num en rads de dif entre empezar un giro y terminar un giro
+        n_th = 10   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
+        dist_th = 0.2 # Num en metros de dif entre dejar de ver signal y action take moment
+        turn_th = 1.0 # Num en rads de dif entre empezar un giro y terminar un giro
+        slope_th = 0.15 # Pendiente maxima (en valor absoluto) para considerar la recta horizontal
+        height_th = 123 # Umbral (px) de altura de la recta: por debajo, el borde esta cerca
+        error_th = 8 # Error maximo (px) del ajuste: descarta puntos que no forman una recta
+        min_points = 8 # Num minimo de puntos para fiarse de la regresion (hay pocos en el cruce)
+        dist_max = 0.3 # Seguridad: si odom recorre esto sin ver hueco, actuar igualmente
 
 
         # ------------------ ESTADOS ------------------
@@ -214,7 +243,7 @@ class AutonomousDrivingNode(Node):
         # ------------------ Estado 1 ------------------
         if self.state == 1:
             # Manda road_following
-            self.vel_msg.linear.x = self.road_following_vel.linear.x
+            self.vel_msg.linear.x = self.road_following_vel.linear.x * 0.8
             self.vel_msg.angular.z = self.road_following_vel.angular.z
             self.get_logger().info(f"Estado {self.state}")
 
@@ -239,7 +268,7 @@ class AutonomousDrivingNode(Node):
         # ------------------ Estado 2 ------------------
         if self.state == 2:
             # Manda road_following
-            self.vel_msg.linear.x = self.road_following_vel.linear.x
+            self.vel_msg.linear.x = self.road_following_vel.linear.x * 0.7
             self.vel_msg.angular.z = self.road_following_vel.angular.z
             self.get_logger().info(f"Estado {self.state}")
             
@@ -251,10 +280,33 @@ class AutonomousDrivingNode(Node):
             self.pos_post = self.pose[0], self.pose[1]
 
             # Calculo de distancia
-            dist = abs(m.sqrt((self.pos_prev[0] - self.pos_post[0])**2 + (self.pos_prev[1] - self.pos_post[1])))
+            dist = abs(m.sqrt((self.pos_prev[0] - self.pos_post[0])**2 + (self.pos_prev[1] - self.pos_post[1])**2))
+
+            # Trigger por threshold en ROI del lado del giro (stop sale girando a dere)
+            if self.sign_max == SIGN_LEFT:
+                cols, heights = self.points_left
+            else:
+                cols, heights = self.points_right
+            if self.sign_max in (SIGN_LEFT, SIGN_RIGHT, SIGN_STOP):
+                line_close = False
+                if len(cols) >= min_points:
+                    # Regresion lineal: altura = slope * columna + intercept
+                    slope, intercept = np.polyfit(cols, heights, 1)
+                    height = float(np.mean(heights))
+                    error = float(np.std(heights - (slope * cols + intercept)))
+                    # Recta casi horizontal, baja (cerca) y bien ajustada
+                    line_close = abs(slope) < slope_th and height < height_th and error < error_th
+                    self.get_logger().info(f"Regresion -> n: {len(cols)}, pendiente: {slope:.2f}, altura: {height:.0f}, error: {error:.1f}")
+                else:
+                    self.get_logger().info(f"Regresion -> pocos puntos: {len(cols)}")
+                take_action = line_close or dist > dist_max
+                if take_action:
+                    self.get_logger().info("Trigger por regresion" if line_close else "Trigger por dist_max")
+            else:
+                take_action = dist > dist_th
 
             # Trigger de cambio de estado
-            if dist > dist_th:
+            if take_action:
                 self.state = 3
                 self.get_logger().info(f"Cambio a estado {self.state}")
                 # Reset variables
@@ -300,12 +352,22 @@ class AutonomousDrivingNode(Node):
                 self.stop += 1
                 if self.stop > 50:
                     # Despues de stop, girar dere
-                    self.sign_max == SIGN_RIGHT
+                    self.sign_max = SIGN_RIGHT
+                    self.get_logger().info("Salgo del stop")
                     # Reset counter stop
                     self.stop = 0
 
-            turn = abs(m.atan2(m.sin(self.yaw_post - self.yaw_prev), m.cos(self.yaw_post - self.yaw_prev)))
-            
+            if self.sign_max == SIGN_FORWARD:
+                self.state = 0
+                self.get_logger().info(f"Cambio a estado {self.state}")
+                self.yaw_prev = None
+                self.yaw_post = None
+
+            if self.yaw_post != None and self.yaw_prev != None:
+                turn = abs(m.atan2(m.sin(self.yaw_post - self.yaw_prev), m.cos(self.yaw_post - self.yaw_prev)))
+            else:
+                turn = 0.0
+
             # Trigger de cambio
             if turn > turn_th:
                 self.state = 0
