@@ -123,20 +123,41 @@ class RoadFollowingNode(Node):
                 L_side = vec[0:10]
                 R_side = vec[-11:-1]
                 direction = 1 if max(L_side) - max(R_side) > 0 else -1
-                # print(f"estado giro")
-                angular_velocity = 0.7 * direction
+                print(f"estado giro")
+                angular_velocity = 0.35 * direction
                 linear_velocity = 0.1
 
             else:
+                # --- 1. Lógica de dirección original ---
                 max_point = np.argmax(vec)
-                mid_points = np.average(vec[new_width//2-30:new_width//2+30])
-                # print(mid_points)
+                mid_points = np.average(vec[new_width//2-10:new_width//2+10])
                 dir = 1 if new_width//2 - max_point > 0 else -1
                 turn = abs(mid_points-vec[max_point])*dir
-                angular_velocity = turn/new_width
-                linear_velocity = 0.2
-                # print(f"turn = {angular_velocity}")
-                # print(f"linear = {linear_velocity}")
+                direction_error = turn / new_width
+
+                # --- 2. Nueva lógica de posición (segmento del fondo) ---
+                # Agrupamos los puntos que están más lejos (el fondo de la carretera)
+                far_threshold = max_vec - 15  # Margen para considerar que están "al fondo"
+                far_indices = np.where(vec >= far_threshold)[0]
+                
+                if len(far_indices) > 0:
+                    # Calculamos el centro X del fondo
+                    far_center = np.mean(far_indices)
+                    # Error positivo si el fondo está a la izquierda, negativo si a la derecha
+                    position_error = (new_width // 2) - far_center
+                else:
+                    position_error = 0.0
+
+                # --- 3. Combinar ambos controles ---
+                # k_pos: Cuánto corrige su posición lateral
+                # k_dir: Cuánto corrige su ángulo de dirección
+                k_pos = 0.001  # Tendrás que calibrar este valor
+                k_dir = 1.0    # Mantenemos tu lógica de dirección
+                
+                angular_velocity = ((k_pos * position_error) + (k_dir * direction_error)) * 0.9
+                linear_velocity = 0.15
+                
+                # print(f"Pos Error: {position_error:.2f}, Dir Error: {direction_error:.2f}")
 
 
             
