@@ -5,9 +5,9 @@ from rclpy.node import Node
 import numpy as np
 import math as m
 from cv_bridge import CvBridge
-import cv2
+import json, time
 
-from std_msgs.msg import Int32
+from std_msgs.msg import Int32, String
 from sensor_msgs.msg import Image, LaserScan
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -44,12 +44,17 @@ class AutonomousDrivingNode(Node):
         cmd_vel_topic = self.get_parameter('cmd_vel_topic').value
         road_perception_ground_topic = self.get_parameter('road_perception_ground_topic').value
         odom_topic = self.get_parameter('odom_topic').value
+        self.odom_topic = odom_topic
         scan_topic_ = self.get_parameter('scan_topic').value
         self.lidar_type = self.get_parameter('lidar_type').value
         self.simulation = self.get_parameter('simulation').get_parameter_value().bool_value
 
         # Variables for callbacks
         self.pose = [0, 0, 0]  # x, y, yaw
+        self.act_ticks = 0
+        self.dist_dr, self.dist_odom, self.t_tick, self.trig_count = 0.0, 0.0, None, 0
+        self.odom_ok = False
+        self.odom_rej = 0
         self.front_scan = []
         self.scan_uninitialized = True
         self.sign_lbl = SIGN_EMPTY
@@ -85,7 +90,17 @@ class AutonomousDrivingNode(Node):
         self.points_left = (np.array([]), np.array([]))
         self.points_right = (np.array([]), np.array([]))
 
+        self.road_far = 240
+
         # Subscribers
+        # Estado del giro de road_following (turning/turned): coordinacion de giros
+        self.create_subscription(String, '/road_following/debug', self.rf_debug_callback, 10)
+        self.rf_debug = {}
+        self.rf_turn_seen = False
+        self.approach_ticks = 12   # ticks (0.1 s) de avance recto tras el trigger antes de ordenar el giro
+        self.pending_reads = [0, 0, 0, 0]   # signals vistas en la 2a mitad de un giro (la siguiente suele aparecer antes de acabarlo)
+        self.turn_cmd_pub = self.create_publisher(Int32, '/road_following/turn_cmd', 10)
+        self.turn_hint_pub = self.create_publisher(Int32, '/road_following/turn_hint', 10)
         road_ground_sub = self.create_subscription(Image, road_perception_ground_topic, self.ground_image_callback, 10)
         road_following_vel_sub = self.create_subscription(Twist, road_follow_velocity_topic, self.follow_road_callback, 10)
         traffic_sign_sub = self.create_subscription(TrafficSignArray, traffic_signs_topic, self.traffic_signs_callback, 10)
@@ -107,9 +122,22 @@ class AutonomousDrivingNode(Node):
         q = msg.pose.pose.orientation
         quaternion = [q.x, q.y, q.z, q.w]
         _, _, yaw = euler_from_quaternion(quaternion)
+        x, y = msg.pose.pose.position.x, msg.pose.pose.position.y
 
-        self.pose[0] = msg.pose.pose.position.x
-        self.pose[1] = msg.pose.pose.position.y
+        # Filtro de continuidad: /odom llegaba con DOS fuentes alternando (yaw -25/-95 grados, saltos de
+        # 0.4 m). Se bloquea en una y se descartan saltos >15 grados o >0.1 m entre mensajes. Si 30 seguidos
+        # son rechazados (se perdio la fuente buena / reset de odom), se re-engancha.
+        if self.odom_ok:
+            dyaw = abs(m.atan2(m.sin(yaw - self.pose[2]), m.cos(yaw - self.pose[2])))
+            dpos = m.hypot(x - self.pose[0], y - self.pose[1])
+            if dyaw > m.radians(15) or dpos > 0.1:
+                self.odom_rej += 1
+                if self.odom_rej < 30:
+                    return
+        self.odom_rej = 0
+        self.odom_ok = True
+        self.pose[0] = x
+        self.pose[1] = y
         self.pose[2] = yaw
         #self.get_logger().info(f"Odom Pose -> X: {self.pose[0]:.2f}, Y: {self.pose[1]:.2f}, Yaw: {m.degrees(self.pose[2]):.2f} deg")
 
@@ -176,6 +204,17 @@ class AutonomousDrivingNode(Node):
         # Print pixel info, remove later
         #self.get_logger().info(f"Pixel info: {cv_image[image_width//2, image_height//2]}")
 
+
+        # Altura del fondo de la carretera: MISMO calculo que road_following (max_vec). Cuando baja de ~125
+        # road_following empieza a girar por si mismo: es el cruce. Las signals (giro/stop) actuan en ese punto.
+        img = cv_image[:image_height - 30, 15:image_width - 15]
+        rev_mask = (img == 0)[::-1, :]
+        valid = rev_mask.any(axis=0)
+        rows = image_height - 31 - np.argmax(rev_mask, axis=0)
+        vec = np.where(valid, np.abs(240 - rows), 240)   # columna sin negro = carretera hasta el borde superior (lejos)
+        self.road_far = int(vec.max())
+        self.last_roi = (image_width, image_height)
+
         # Espacio libre en cada lado: misma idea que road_following, sobre ROI pequeña
         bottom = 30                      # filas ignoradas abajo (como road_following)
         side_w = image_width // 8        # ancho ROI lateral (estrecho: en el cruce se ve muy poco pasillo)
@@ -184,6 +223,10 @@ class AutonomousDrivingNode(Node):
         right_roi = cv_image[:image_height - bottom, image_width - side_w:image_width - margin]
         self.points_left = self.free_space(left_roi, bottom)
         self.points_right = self.free_space(right_roi, bottom)
+
+    def rf_debug_callback(self, msg):
+        try: self.rf_debug = json.loads(msg.data)
+        except Exception: pass
 
     def free_space(self, roi, bottom):
         """Distancia (px, desde borde inferior de la imagen) hasta el primer pixel negro
@@ -209,11 +252,15 @@ class AutonomousDrivingNode(Node):
         n_th = 10   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
         dist_th = 0.2 # Num en metros de dif entre dejar de ver signal y action take moment
         turn_th = 0.7 # Num en rads de dif entre empezar un giro y terminar un giro
-        slope_th = 0.15 # Pendiente maxima (en valor absoluto) para considerar la recta horizontal
-        height_th = 136 # Umbral (px) de altura de la recta: por debajo, el borde esta cerca
+        slope_th = 0.15 # Pendiente maxima de la recta plana del cruce (en cualquiera de los dos ROI)
+        slope_tilt_th = 0.5 # Pendiente maxima si el robot va girado y la recta llega inclinada (-0.36..-0.6 medido)
+        tilt_min_dist = 0.45 # m recorridos en estado 2 antes de aceptar una recta inclinada (antes disparaba lejos: borde diagonal, no cruce)
+        height_th = 136 # Altura (px) de la recta por debajo de la cual el cruce esta cerca (sesion 1: disparos correctos en 134-136)
         error_th = 8 # Error maximo (px) del ajuste: descarta puntos que no forman una recta
+        end_th = 125 # Fondo de carretera (px) por debajo del cual la carretera se acaba: mismo umbral con el que road_following gira solo
+        confirm_n = 2 # Ticks seguidos cumpliendo la condicion antes de actuar (descarta ruido)
         min_points = 5 # Num minimo de puntos para fiarse de la regresion (hay pocos en el cruce)
-        dist_max = 0.7 # Seguridad: si odom recorre esto sin ver hueco, actuar igualmente
+        dist_max = 1.0 # Seguridad: si se recorre esto (m, integrando la velocidad ordenada) sin ver el cruce, se salta la signal
 
 
         # ------------------ ESTADOS ------------------
@@ -227,6 +274,8 @@ class AutonomousDrivingNode(Node):
         # ↓ Finish action with odom
         # Estado 0
         
+        turn_cmd = 0   # +1 izq / -1 dcha: orden de giro a road_following (solo en estado 3)
+
         # ------------------ Estado 0 ------------------
         if self.state == 0:
             # Manda road_following
@@ -259,6 +308,7 @@ class AutonomousDrivingNode(Node):
             if self.no_sign_counts > n_th:
                 self.state = 2
                 self.get_logger().info(f"Cambio a estado {self.state}")
+                self.dist_dr, self.dist_odom, self.t_tick, self.trig_count = 0.0, 0.0, None, 0
                 # Guardo action a realizar
                 self.sign_max = int(np.argmax(self.sign_reads))
                 # Reset de reads
@@ -279,31 +329,40 @@ class AutonomousDrivingNode(Node):
             # Guardo pos del robot en cada momento
             self.pos_post = self.pose[0], self.pose[1]
 
-            # Calculo de distancia
-            dist = abs(m.sqrt((self.pos_prev[0] - self.pos_post[0])**2 + (self.pos_prev[1] - self.pos_post[1])**2))
+            # Distancia en estado 2: se integra la velocidad ORDENADA (/odom daba saltos de 0.85 m al re-engancharse
+            # el filtro y forzaba el dist_max). La de odom queda solo como diagnostico en el meta.
+            now_t = time.time()
+            if self.t_tick is not None:
+                self.dist_dr += max(float(self.vel_msg.linear.x), 0.0) * min(now_t - self.t_tick, 0.3)
+            self.t_tick = now_t
+            dist = self.dist_dr
+            self.dist_odom = abs(m.sqrt((self.pos_prev[0] - self.pos_post[0])**2 + (self.pos_prev[1] - self.pos_post[1])**2))
 
-            # Trigger por threshold en ROI del lado del giro (stop sale girando a dere)
-            if self.sign_max == SIGN_LEFT:
-                cols, heights = self.points_left
-            else:
-                cols, heights = self.points_right
-            if self.sign_max in (SIGN_LEFT, SIGN_RIGHT,SIGN_STOP):
-                line_close = False
-                if len(cols) >= min_points:
-                    # Regresion lineal: altura = slope * columna + intercept
-                    slope, intercept = np.polyfit(cols, heights, 1)
-                    height = float(np.mean(heights))
-                    error = float(np.std(heights - (slope * cols + intercept)))
-                    # Recta casi horizontal, baja (cerca) y bien ajustada
-                    line_close = abs(slope) < slope_th and height < height_th and error < error_th
-                    self.get_logger().info(f"Regresion -> n: {len(cols)}, pendiente: {slope:.2f}, altura: {height:.0f}, error: {error:.1f}")
-                else:
-                    self.get_logger().info(f"Regresion -> pocos puntos: {len(cols)}")
-                take_action = line_close 
+            # Trigger (giros Y stop, misma logica y misma distancia). Se actua cuando:
+            #  a) recta PLANA cercana en cualquier ROI (|pendiente|<slope_th, h<height_th): boca del cruce, o
+            #  b) recta INCLINADA (robot girado) en el ROI del giro, solo tras tilt_min_dist recorridos, o
+            #  c) el fondo de la carretera baja de end_th (la carretera se acaba: road_following giraria solo).
+            if self.sign_max in (SIGN_LEFT, SIGN_RIGHT, SIGN_STOP):
+                turn_side = "izq" if self.sign_max == SIGN_LEFT else "der"
+                flat = tilted = False
+                for name, (cols, heights) in (("izq", self.points_left), ("der", self.points_right)):
+                    if len(cols) >= min_points:
+                        slope, intercept = np.polyfit(cols, heights, 1)
+                        height = float(np.mean(heights))
+                        error = float(np.std(heights - (slope * cols + intercept)))
+                        if height < height_th and error < error_th:
+                            if abs(slope) < slope_th:
+                                flat = True
+                            elif abs(slope) < slope_tilt_th and name == turn_side and dist > tilt_min_dist:
+                                tilted = True
+                end = self.road_far < end_th
+                why = "plana" if flat else "inclinada" if tilted else "fin_carretera" if end else ""
+                self.trig_count = self.trig_count + 1 if (flat or tilted or end) else 0
+                take_action = self.trig_count >= confirm_n
                 if take_action:
-                    self.get_logger().info("Trigger por regresion")
+                    self.get_logger().info(f"Trigger ({why}): dist {dist:.2f}, fondo {self.road_far}")
                 if dist > dist_max:
-                    self.sign_max = SIGN_FORWARD 
+                    self.sign_max = SIGN_FORWARD
                     # esto hace que si se pasa la signal sin actuar, continue con road_following
                     # como tal pasa a SIGN_FORWARD -> estado 3 -> estado 0
 
@@ -325,29 +384,35 @@ class AutonomousDrivingNode(Node):
         # ------------------ Estado 3 ------------------
         if self.state == 3:
             # Manda Action
-            if self.sign_max == SIGN_LEFT:
-                # Guardar yaw de giro inicial
-                if self.yaw_prev == None: self.yaw_prev = self.pose[2]
-
-                # Guardar giro del robot en cada momento
-                self.yaw_post = self.pose[2]
-
-                # Girar izda
-                self.vel_msg.angular.z = 0.35
-                self.vel_msg.linear.x = 0.1
-                self.get_logger().info("Girando izda")
-
-            if self.sign_max == SIGN_RIGHT:
-                # Guardar yaw de giro inicial
-                if self.yaw_prev == None: self.yaw_prev = self.pose[2]
-
-                # Guardar giro del robot en cada momento
-                self.yaw_post = self.pose[2]
-
-                # Girar dere
-                self.vel_msg.angular.z = -0.35
-                self.vel_msg.linear.x = 0.1
-                self.get_logger().info("Girando dere")
+            finish_turn = False
+            if self.sign_max in (SIGN_LEFT, SIGN_RIGHT):
+                # El giro lo hace UN solo nodo: road_following (80 grados por odometria, mismo giro que va bien).
+                # Antes giraban los dos: ~40 grados aqui + 80 alli (sobregiro) o incluso en sentidos opuestos.
+                direction = 1 if self.sign_max == SIGN_LEFT else -1
+                rf_turning = bool(self.rf_debug.get('turning'))
+                if rf_turning: self.rf_turn_seen = True
+                # La siguiente signal puede verse antes de que acabe el giro (vuelta 2: izq a t=91.4 con el giro hasta 93.7).
+                # Pasada la mitad del giro la signal anterior ya no esta a la vista, asi que se acumula para despues.
+                turned_now = self.rf_debug.get('turned')
+                if self.sign_lbl != SIGN_EMPTY and turned_now is not None and turned_now >= 45:
+                    self.pending_reads[int(self.sign_lbl)] += 1
+                self.act_ticks += 1
+                # Se manda la orden hasta que road_following confirma que esta girando
+                # Primero avanza APPROACH_TICKS en recto (posicion de giro fija); luego road_following gira en sitio hasta que
+                # el robot arranca la rotacion (tarda 1.5-2.7 s en llegar a 0.4 rad/s) y sigue con el arco.
+                approaching = self.act_ticks <= self.approach_ticks
+                turn_cmd = 0 if (self.rf_turn_seen or approaching) else direction
+                self.vel_msg.linear.x = self.road_following_vel.linear.x
+                self.vel_msg.angular.z = self.road_following_vel.angular.z
+                self.get_logger().info(f"Giro {'izda' if direction > 0 else 'dcha'} (road_following: girando={rf_turning}, girado={self.rf_debug.get('turned')})")
+                if self.rf_turn_seen and not rf_turning:
+                    finish_turn = True                       # road_following ya termino sus 80 grados
+                elif self.act_ticks > 100:
+                    finish_turn = True
+                    self.get_logger().warn("Timeout del giro (10 s)")
+                elif not self.rf_turn_seen and self.act_ticks > self.approach_ticks + 15:
+                    finish_turn = True
+                    self.get_logger().warn("road_following no respondio a la orden de giro (1.5 s)")
 
             if self.sign_max == SIGN_STOP:
                 # Hacer stop
@@ -370,19 +435,26 @@ class AutonomousDrivingNode(Node):
                 self.yaw_prev = None
                 self.yaw_post = None
 
-            if self.yaw_post != None and self.yaw_prev != None:
-                turn = abs(m.atan2(m.sin(self.yaw_post - self.yaw_prev), m.cos(self.yaw_post - self.yaw_prev)))
-            else:
-                turn = 0.0
-
-            # Trigger de cambio
-            if turn > turn_th:
+            if finish_turn:
                 self.state = 0
+                self.act_ticks = 0
+                self.rf_turn_seen = False
+                turn_cmd = 0
+                if sum(self.pending_reads) >= 2:
+                    # Habia una signal ya a la vista antes de acabar el giro: seguir directamente en estado 1
+                    self.sign_reads = list(self.pending_reads)
+                    self.no_sign_counts = 0
+                    self.state = 1
+                    self.get_logger().info(f"Signal vista durante el giro {self.pending_reads}: estado 1")
+                self.pending_reads = [0, 0, 0, 0]
                 self.get_logger().info(f"Cambio a estado {self.state}")
-                self.yaw_prev = None
-                self.yaw_post = None
-                
 
+        # Ordenes a road_following: direccion esperada en el cruce (hint) y giro ya (cmd)
+        hint = 0
+        if self.state in (2, 3):
+            hint = 1 if self.sign_max == SIGN_LEFT else -1 if self.sign_max in (SIGN_RIGHT, SIGN_STOP) else 0
+        self.turn_hint_pub.publish(Int32(data=int(hint)))
+        self.turn_cmd_pub.publish(Int32(data=int(turn_cmd)))
 
         # Publish the final velocity command
         self.vel_pub.publish(self.vel_msg)
