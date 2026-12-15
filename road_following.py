@@ -45,7 +45,7 @@ class RoadFollowingNode(Node):
         
         # ROS Publishers
         self.velocity_publisher = self.create_publisher(Twist, cmd_vel_topic, 10)
-        self.debug_publisher = self.create_publisher(String, '/road_following/debug', 10)   # turning/turned: lo lee autonomous_driving para coordinar giros
+        self.debug_publisher = self.create_publisher(String, '/road_following/debug', 10)   # estado interno para el live viewer
         
         # OpenCV bridge
         self.bridge = CvBridge()
@@ -63,7 +63,8 @@ class RoadFollowingNode(Node):
         self.odom_ok = False
         self.turn_int = 0.0         # giro acumulado (rad) integrando wz: el yaw de /odom salta entre dos pistas
         self.turn_direction = 1
-        self.turn_target = math.radians(80)  # giro objetivo (ajustable)
+        self.turn_target = math.radians(70)  # giro objetivo (ajustable)
+        # antes era 80
         self.err_f = 0.0
         self.err_prev = 0.0
         self.turn_done = False     # evita reentrar en giro hasta ver recta de nuevo
@@ -135,7 +136,8 @@ class RoadFollowingNode(Node):
             vec[vec <= max_vec - 10] = 0
             
             # TODO: The robot must be in the middle of the road
-            th = 125
+            th = 120  # antes era 125
+            # sim 115
             turned_deg = None
             far_c = None
             if max_vec >= th:
@@ -180,7 +182,7 @@ class RoadFollowingNode(Node):
                     # El robot tarda 1.5-2.7 s en arrancar la rotacion: hasta que gira de verdad no avanza
                     # (avanzando en ese lag se metia en medio del cruce y rozaba la isla verde).
                     spinning = abs(self.wz) >= 0.25 or time.time() - self.turn_start_time > 2.5
-                    linear_velocity = 0.1 if spinning else 0.0
+                    linear_velocity = 0.1 if spinning else 0.05
 
             if self.turning:
                 pass
