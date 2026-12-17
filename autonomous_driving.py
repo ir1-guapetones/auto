@@ -5,9 +5,8 @@ from rclpy.node import Node
 import numpy as np
 import math as m
 from cv_bridge import CvBridge
-import cv2
-import os
-import json, base64, threading, time, urllib.request
+import json
+import time
 
 from std_msgs.msg import Int32, String
 from sensor_msgs.msg import Image, LaserScan
@@ -23,7 +22,6 @@ SIGN_LEFT = 1
 SIGN_RIGHT = 2
 SIGN_STOP = 3
 SIGN_EMPTY = -1
-SIGN_NAMES = {SIGN_FORWARD: 'recto', SIGN_LEFT: 'izq', SIGN_RIGHT: 'dcha', SIGN_STOP: 'stop', SIGN_EMPTY: 'ninguna'}
 
 class AutonomousDrivingNode(Node):
     def __init__(self):
@@ -47,7 +45,6 @@ class AutonomousDrivingNode(Node):
         cmd_vel_topic = self.get_parameter('cmd_vel_topic').value
         road_perception_ground_topic = self.get_parameter('road_perception_ground_topic').value
         odom_topic = self.get_parameter('odom_topic').value
-        self.odom_topic = odom_topic
         scan_topic_ = self.get_parameter('scan_topic').value
         self.lidar_type = self.get_parameter('lidar_type').value
         self.simulation = self.get_parameter('simulation').get_parameter_value().bool_value
@@ -95,31 +92,9 @@ class AutonomousDrivingNode(Node):
         self.points_left = (np.array([]), np.array([]))
         self.points_right = (np.array([]), np.array([]))
 
-        # Debug camera logger: guarda imagenes ground anotadas en estado 2
-        self.debug_dir = os.path.expanduser('~/IR/debug_cam')
-        os.makedirs(self.debug_dir, exist_ok=True)
-        self.last_img = None
-        self.debug_n = 0
-        self.debug_info = []
-        self.live_dist, self.live_action = 0.0, False
         self.road_far = 240
 
-        # Live viewer (ibaimart.com/live): sube frames anotados y recibe comandos de lista blanca
-        self.live_url = os.environ.get('ROBOT_LIVE_URL', 'https://ibaimart.com/live')
-        live_pass = os.environ.get('ROBOT_LIVE_PASS') or (open(os.path.expanduser('~/.robot_live_pass')).read().strip() if os.path.exists(os.path.expanduser('~/.robot_live_pass')) else '')
-        self.live_auth = 'Basic ' + base64.b64encode(('robot:' + live_pass).encode()).decode()
-        self.live_enabled = os.environ.get('ROBOT_LIVE', '1') != '0'
-        self.live_job = None            # un solo hueco: siempre el frame mas reciente
-        self.live_evt = threading.Event()
-        self.live_cmds = []             # comandos recibidos, se aplican en el timer
-        self.live_lock = threading.Lock()
-        self.live_last_push = 0.0
-        self.paused = False
-        if self.live_enabled:
-            threading.Thread(target=self.live_worker, daemon=True).start()
-
         # Subscribers
-        self.create_subscription(String, '/web_control/cmd', self.web_cmd_callback, 10)
         self.create_subscription(String, '/road_following/debug', self.rf_debug_callback, 10)
         self.rf_debug = {}
         self.rf_turn_seen = False
@@ -170,7 +145,6 @@ class AutonomousDrivingNode(Node):
         self.pose[0] = x
         self.pose[1] = y
         self.pose[2] = yaw
-        #self.get_logger().info(f"Odom Pose -> X: {self.pose[0]:.2f}, Y: {self.pose[1]:.2f}, Yaw: {m.degrees(self.pose[2]):.2f} deg")
 
     def lidar_callback(self, msg):            
         self.scan = msg.ranges
@@ -182,7 +156,6 @@ class AutonomousDrivingNode(Node):
             self.laser_Q1 = self.scan_mid//2
             self.laser_Q2 = self.scan_mid
             self.laser_Q3 = self.scan_mid//2 + self.scan_mid
-            # self.get_logger().info("\n Laser info: \n \t > max_range: %.2f \n \t > scan_count: %d \n \t > anglemin: %.2f \n \t > angleinc: %.5f"%(scan_msg.range_max, self.scan_count, scan_msg.angle_min, scan_msg.angle_increment))
             # Compute bearings
             self.bearings = []
             for i in range(0, self.scan_count):
@@ -207,8 +180,7 @@ class AutonomousDrivingNode(Node):
                 self.front_scan.append(self.scan[i])
 
 
-            # Print scan len for debugging, remove later
-            #self.get_logger().info(f"Lidar Front Scan Length: {len(self.front_scan)}")
+          
 
 
     def traffic_signs_callback(self, msg):
@@ -220,8 +192,7 @@ class AutonomousDrivingNode(Node):
         else:
             self.sign_lbl = SIGN_EMPTY
 
-        # Print detected sign label for debugging, remove later
-        #self.get_logger().info(f"Detected Traffic Sign Label: {self.sign_lbl}")
+   
 
 
     def ground_image_callback(self, msg):
@@ -230,12 +201,7 @@ class AutonomousDrivingNode(Node):
         cv_image = self.bridge.imgmsg_to_cv2(msg)
         image_width = cv_image.shape[1]
         image_height = cv_image.shape[0]
-        # Print image information, remove later
-        #self.get_logger().info(f"Image width (columns): {image_width}, Image height (rows): {image_height}")
-        # Print pixel info, remove later
-        #self.get_logger().info(f"Pixel info: {cv_image[image_width//2, image_height//2]}")
-
-        self.last_img = cv_image.copy()
+        
 
         # Altura del fondo de la carretera: MISMO calculo que road_following (max_vec). Cuando baja de ~125
         # road_following empieza a girar por si mismo: es el cruce. Las signals (giro/stop) actuan en ese punto.
@@ -256,121 +222,15 @@ class AutonomousDrivingNode(Node):
         self.points_left = self.free_space(left_roi, bottom)
         self.points_right = self.free_space(right_roi, bottom)
 
-    def render_debug(self, take_action, dist):
-        """Imagen ground con ROI, puntos de borde y datos de regresion."""
-        if self.last_img is None:
-            return None
-        img = self.last_img
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        else:
-            img = img.copy()
-        h, w = img.shape[:2]
-        bottom, side_w, margin = 30, w // 8, 5
-        # ROI izq (azul) y der (rojo)
-        cv2.rectangle(img, (margin, 0), (side_w, h - bottom), (255, 0, 0), 1)
-        cv2.rectangle(img, (w - side_w, 0), (w - margin, h - bottom), (0, 0, 255), 1)
-        # Puntos de borde detectados (altura = distancia desde borde inferior)
-        for cols, hts, off, col in ((self.points_left[0], self.points_left[1], margin, (255, 0, 0)),
-                                    (self.points_right[0], self.points_right[1], w - side_w, (0, 0, 255))):
-            for c, ht in zip(cols, hts):
-                cv2.circle(img, (int(c + off), int(h - ht)), 1, col, -1)
-        # Linea height_th (136)
-        cv2.line(img, (0, h - 136), (w, h - 136), (0, 255, 0), 1)
-        act = SIGN_NAMES.get(self.sign_max) if self.state in (2, 3) else '-'
-        txt = [f"est={self.state} det={SIGN_NAMES.get(int(self.sign_lbl))} accion={act} dist={dist:.2f} take={take_action} pause={self.paused}",
-               f"votos={self.sign_reads}"] + self.debug_info
-        for i, t in enumerate(txt):
-            cv2.putText(img, t, (5, 12 + 12 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 255), 1)
-        return img
-
-    def save_debug_image(self, take_action, dist):
-        """Guarda a disco el frame anotado (solo estado 2)."""
-        img = self.render_debug(take_action, dist)
-        if img is None:
-            return
-        cv2.imwrite(os.path.join(self.debug_dir, f"{self.debug_n:05d}.png"), img)
-        self.debug_n += 1
-
-    ############################ Live viewer ############################
-    def live_push(self, dist=0.0, take_action=False):
-        """Encola (max 10 Hz) el frame mas reciente para subir. No bloquea el control."""
-        now = time.time()
-        if not self.live_enabled or now - self.live_last_push < 0.1:
-            return
-        img = self.render_debug(take_action, dist)
-        if img is None:
-            return
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 75])
-        if not ok:
-            return
-        action = SIGN_NAMES.get(self.sign_max) if self.state in (2, 3) else None   # accion decidida pendiente/en curso
-        meta = {'state': self.state, 'sign': self.sign_max, 'sign_lbl': int(self.sign_lbl), 'dist': round(dist, 3),
-                'det': SIGN_NAMES.get(int(self.sign_lbl)),            # signal detectada AHORA
-                'action': action,                                      # recto/izq/dcha/stop elegida (estados 2-3)
-                'reads': dict(zip(('recto', 'izq', 'dcha', 'stop'), self.sign_reads)),   # votos acumulados (estado 1)
-                'no_sign': self.no_sign_counts, 'stop_t': self.stop,
-                'paused': self.paused, 'lin': round(float(self.vel_msg.linear.x), 3),
-                'ang': round(float(self.vel_msg.angular.z), 3), 'reg': self.debug_info,
-                'rf_lin': round(float(self.road_following_vel.linear.x), 3), 'rf_ang': round(float(self.road_following_vel.angular.z), 3),
-                'pose': [round(self.pose[0], 3), round(self.pose[1], 3), round(m.degrees(self.pose[2]), 1)],
-                'yaw_turn': round(m.degrees(m.atan2(m.sin(self.yaw_post - self.yaw_prev), m.cos(self.yaw_post - self.yaw_prev))), 1) if (self.yaw_post is not None and self.yaw_prev is not None) else None,
-                'pts': [len(self.points_left[0]), len(self.points_right[0])],
-                'dist_odom': round(self.dist_odom, 3), 'far': self.road_far, 'rf': self.rf_debug, 'odom': {'rej': self.odom_rej_total, 'src': dict(self.odom_cnt), 'pubs': self.count_publishers(self.odom_topic)}}
-        self.live_last_push = now
-        self.live_job = (buf.tobytes(), meta)
-        self.live_evt.set()
-
-    def live_worker(self):
-        """Hilo aparte: sube el ultimo frame (cam 'debug'). Los comandos llegan por /web_control/cmd."""
-        last_err = 0.0
-        while True:
-            self.live_evt.wait(timeout=0.5)
-            self.live_evt.clear()
-            try:
-                job, self.live_job = self.live_job, None
-                if job:
-                    data, meta = job
-                    req = urllib.request.Request(self.live_url + '/api/upload', data=data, headers={
-                        'Authorization': self.live_auth, 'Content-Type': 'image/jpeg', 'User-Agent': 'robot-live/1.0', 'X-Cam': 'debug',
-                        'X-Meta': base64.b64encode(json.dumps(meta).encode()).decode()})
-                    urllib.request.urlopen(req, timeout=3).read()
-            except Exception as e:
-                if time.time() - last_err > 30:
-                    last_err = time.time()
-                    self.get_logger().warn(f"Live viewer sin conexion: {e}")
-                time.sleep(1)
-
     def rf_debug_callback(self, msg):
+        """Actualiza el estado de giro publicado por road_following.
+
+        El JSON incluye `turning` y `turned`, usados para saber si el giro comenzo,
+        cuantos grados lleva y cuando ha terminado. Si el mensaje no es JSON valido,
+        se conserva el ultimo estado recibido.
+        """
         try: self.rf_debug = json.loads(msg.data)
         except Exception: pass
-
-    def web_cmd_callback(self, msg):
-        with self.live_lock:
-            self.live_cmds.append(msg.data)
-
-    def apply_live_cmds(self):
-        """Aplica comandos de lista blanca recibidos de la web."""
-        with self.live_lock:
-            cmds, self.live_cmds = self.live_cmds, []
-        for c in cmds:
-            if c == 'pause':
-                self.paused = True
-            elif c == 'resume':
-                self.paused = False
-            elif c == 'reset':
-                self.state = 0
-                self.pos_prev = self.pos_post = None
-                self.yaw_prev = self.yaw_post = None
-                self.sign_reads = [0, 0, 0, 0]
-                self.no_sign_counts = 0
-                self.stop = 0
-                self.act_ticks = 0
-                self.rf_turn_seen = False
-                self.pending_reads = [0, 0, 0, 0]
-            else:
-                continue
-            self.get_logger().info(f"Comando live: {c}")
 
     def free_space(self, roi, bottom):
         """Distancia (px, desde borde inferior de la imagen) hasta el primer pixel negro
@@ -387,44 +247,54 @@ class AutonomousDrivingNode(Node):
         return np.flatnonzero(valid), dist[valid]
 
     def follow_road_callback(self, msg):
+        """Guarda la ultima velocidad calculada por el nodo road_following.
+
+        La arquitectura de subsuncion la usa como velocidad base: la copia directamente
+        en los estados normales y la ajusta durante la lectura de senales o el giro.
+        """
         self.road_following_vel = msg
-        # Print received velocity for debugging, remove later
-        #self.get_logger().info(f"Received Road Following Velocity -> Linear: {msg.linear.x:.2f}, Angular: {msg.angular.z:.2f}")
 
     def subsumption_architecture(self):
+        """Ejecuta un ciclo del automata y publica las ordenes del robot.
+
+        Estados:
+        0. Seguir road_following hasta detectar una senal.
+        1. Acumular votos de senales hasta dejar de verla.
+        2. Acercarse al cruce y esperar el criterio para actuar.
+        3. Ejecutar el giro, la parada o la continuacion recta.
+
+        Los bloques de estado son `if` independientes, no `elif`: si un bloque cambia
+        el estado, el bloque siguiente puede ejecutarse en este mismo ciclo.
+        Al final se publican el hint y el comando de giro para road_following, y la
+        velocidad final en `cmd_vel`.
+        """
         # ------------------ PARAMS  ------------------
-        n_th = 10   # Num de SIGN_EMPTY para decidir cuando he dejado de ver una signal
-        dist_th = 0.2 # Num en metros de dif entre dejar de ver signal y action take moment
-        turn_th = 0.6 # Num en rads de dif entre empezar un giro y terminar un giro
+        n_th = 10   # Numero de lecturas de SIGN_EMPTY para decidir cuando he dejado de ver una signal
+        dist_th = 0.2 # Trigger estado 2->3 para SIGN_FORWARD. Metros avanzados sin ver la senal
         slope_th = 0.15 # Pendiente maxima de la recta plana del cruce (en cualquiera de los dos ROI)
-        slope_tilt_th = 0.5 # Pendiente maxima si el robot va girado y la recta llega inclinada (-0.36..-0.6 medido)
-        tilt_min_dist = 0.45 # m recorridos en estado 2 antes de aceptar una recta inclinada (antes disparaba lejos: borde diagonal, no cruce)
-        # era 0.45
-        height_th = 140 # Altura (px) de la recta por debajo de la cual el cruce esta cerca (sesion 1: disparos correctos en 134-136)
-        # antes era 135
-        # sim 120
+        slope_tilt_th = 0.5 # Pendiente maxima si el robot va girado y la recta llega inclinada 
+        tilt_min_dist = 0.45 # m recorridos en estado 2 antes de aceptar una recta inclinada 
+        height_th = 140 # Altura (px) de la recta por debajo de la cual el cruce esta cerca 
+        # en simulation 120
         error_th = 8 # Error maximo (px) del ajuste: descarta puntos que no forman una recta
         end_th = 125 # Fondo de carretera (px) por debajo del cual la carretera se acaba: mismo umbral con el que road_following gira solo
-        confirm_n = 2 # Ticks seguidos cumpliendo la condicion antes de actuar (descarta ruido)
-        min_points = 5 # Num minimo de puntos para fiarse de la regresion (hay pocos en el cruce)
-        dist_max = 0.8 # Seguridad: si se recorre esto (m, integrando la velocidad ordenada) sin ver el cruce, se salta la signal
+        confirm_n = 2 # Ticks seguidos cumpliendo la condicion antes de actuar 
+        min_points = 5 # Num minimo de puntos para fiarse de la regresion 
+        dist_max = 0.8 # Seguridad: si se recorre estos m sin ver el cruce, se salta la signal
 
 
         # ------------------ ESTADOS ------------------
-        # Estado 0: Recta no signal
-        # ↓ Read 1 signal
-        # Estado 1: Read signals and save in reads
-        # ↓ No signals durante x ticks
-        # Estado 2: When 2 turn with odom
-        # ↓ Toca realziar action
-        # Estado 3: Haciendo actions
-        # ↓ Finish action with odom
+        # Estado 0: No hay senal, avanzar con RF
+        # ↓ Leer una senal
+        # Estado 1: Avanzar y guardar lecturas de senales
+        # ↓ Sin senal durante x ticks
+        # Estado 2: Aproximarse al cruce y decidir cuando girar
+        # ↓ Se cumple el criterio de accion
+        # Estado 3: Ejecutar accion correspondiente
+        # ↓ Terminar la ejecucion de la accion
         # Estado 0
         
-        self.apply_live_cmds()
         turn_cmd = 0   # +1 izq / -1 dcha: orden de giro a road_following (solo en estado 3)
-        if self.state != 2:
-            self.debug_info = []
 
         # ------------------ Estado 0 ------------------
         if self.state == 0:
@@ -479,10 +349,12 @@ class AutonomousDrivingNode(Node):
             # Guardo pos del robot en cada momento
             self.pos_post = self.pose[0], self.pose[1]
 
-            # Distancia en estado 2: se integra la velocidad ORDENADA (/odom daba saltos de 0.85 m al re-engancharse
-            # el filtro y forzaba el dist_max). La de odom queda solo como diagnostico en el meta.
+            # La distancia de control se integra con la velocidad ordenada para evitar
+            # saltos de odometria. dist_odom se calcula como referencia, pero no decide
+            # ninguno de los triggers.
             now_t = time.time()
             if self.t_tick is not None:
+                # Limita el intervalo para que una pausa del timer no infle la distancia.
                 self.dist_dr += max(float(self.vel_msg.linear.x), 0.0) * min(now_t - self.t_tick, 0.3)
             self.t_tick = now_t
             dist = self.dist_dr
@@ -495,7 +367,9 @@ class AutonomousDrivingNode(Node):
             if self.sign_max in (SIGN_LEFT, SIGN_RIGHT, SIGN_STOP):
                 turn_side = "izq" if self.sign_max == SIGN_LEFT else "der"
                 flat = tilted = False
-                self.debug_info = []
+                # Ajusta una recta a los bordes visibles de ambos lados del cruce.
+                # Una recta plana cercana indica la boca del cruce; una inclinada solo
+                # cuenta en el lado del giro y despues de avanzar una distancia minima.
                 for name, (cols, heights) in (("izq", self.points_left), ("der", self.points_right)):
                     if len(cols) >= min_points:
                         slope, intercept = np.polyfit(cols, heights, 1)
@@ -506,16 +380,11 @@ class AutonomousDrivingNode(Node):
                                 flat = True
                             elif abs(slope) < slope_tilt_th and name == turn_side and dist > tilt_min_dist:
                                 tilted = True
-                        self.debug_info.append(f"{name} n={len(cols)} sl={slope:.2f} h={height:.0f} e={error:.1f}")
-                    else:
-                        self.debug_info.append(f"{name} pocos puntos n={len(cols)}")
                 end = self.road_far < end_th
                 why = "plana" if flat else "inclinada" if tilted else "fin_carretera" if end else ""
-                self.debug_info.insert(0, f"far={self.road_far} n={self.trig_count}/{confirm_n} {why}")
+                # Exige varios ciclos consecutivos para filtrar detecciones puntuales.
                 self.trig_count = self.trig_count + 1 if (flat or tilted or end) else 0
                 take_action = self.trig_count >= confirm_n
-                self.save_debug_image(take_action, dist)
-                self.live_dist, self.live_action = dist, take_action
                 if take_action:
                     self.get_logger().info(f"Trigger ({why}): dist {dist:.2f}, fondo {self.road_far}")
                 if dist > dist_max:
@@ -524,8 +393,9 @@ class AutonomousDrivingNode(Node):
                     # como tal pasa a SIGN_FORWARD -> estado 3 -> estado 0
 
             else: # SIGN_FORWARD
+                # Para seguir recto basta avanzar una distancia corta desde que se dejo
+                # de ver la senal; no se necesita detectar la geometria del cruce.
                 take_action = dist > dist_th
-                self.live_dist, self.live_action = dist, take_action
 
 
                 
@@ -545,7 +415,6 @@ class AutonomousDrivingNode(Node):
             finish_turn = False
             if self.sign_max in (SIGN_LEFT, SIGN_RIGHT):
                 # El giro lo hace UN solo nodo: road_following (80 grados por odometria, mismo giro que va bien).
-                # Antes giraban los dos: ~40 grados aqui + 80 alli (sobregiro) o incluso en sentidos opuestos.
                 direction = 1 if self.sign_max == SIGN_LEFT else -1
                 rf_turning = bool(self.rf_debug.get('turning'))
                 if rf_turning: self.rf_turn_seen = True
@@ -555,16 +424,15 @@ class AutonomousDrivingNode(Node):
                 if self.sign_lbl != SIGN_EMPTY and turned_now is not None and turned_now >= 45:
                     self.pending_reads[int(self.sign_lbl)] += 1
                 self.act_ticks += 1
-                # Se manda la orden hasta que road_following confirma que esta girando
-                # Primero avanza APPROACH_TICKS en recto (posicion de giro fija); luego road_following gira en sitio hasta que
-                # el robot arranca la rotacion (tarda 1.5-2.7 s en llegar a 0.4 rad/s) y sigue con el arco.
                 approaching = self.act_ticks <= self.approach_ticks
+                # Da tiempo a avanzar hasta el punto de giro; despues ordena el giro
+                # hasta que road_following confirme que lo ha iniciado.
                 turn_cmd = 0 if (self.rf_turn_seen or approaching) else direction
                 self.vel_msg.linear.x = self.road_following_vel.linear.x
                 self.vel_msg.angular.z = self.road_following_vel.angular.z
                 self.get_logger().info(f"Giro {'izda' if direction > 0 else 'dcha'} (road_following: girando={rf_turning}, girado={self.rf_debug.get('turned')})")
                 if self.rf_turn_seen and not rf_turning:
-                    finish_turn = True                       # road_following ya termino sus 80 grados
+                    finish_turn = True                       # road_following indica que el giro termino
                 elif self.act_ticks > 100:
                     finish_turn = True
                     self.get_logger().warn("Timeout del giro (10 s)")
@@ -578,10 +446,10 @@ class AutonomousDrivingNode(Node):
                 self.vel_msg.linear.x = 0.0
                 self.get_logger().info("Stop")
 
-                # Contar duracion de stop
+                # Mantiene la parada durante mas de 50 ciclos del timer (aprox. 5 s).
                 self.stop += 1
                 if self.stop > 50:
-                    # Despues de stop, girar dere
+                    # Al terminar la parada, convierte la accion en un giro a la derecha.
                     self.sign_max = SIGN_RIGHT
                     self.get_logger().info("Salgo del stop")
                     # Reset counter stop
@@ -599,6 +467,8 @@ class AutonomousDrivingNode(Node):
                 self.rf_turn_seen = False
                 turn_cmd = 0
                 if sum(self.pending_reads) >= 2:
+                    # Si la siguiente senal se vio varias veces durante el giro,
+                    # empieza a contarla sin esperar a que vuelva a aparecer.
                     # Habia una signal ya a la vista antes de acabar el giro: seguir directamente en estado 1
                     self.sign_reads = list(self.pending_reads)
                     self.no_sign_counts = 0
@@ -607,19 +477,13 @@ class AutonomousDrivingNode(Node):
                 self.pending_reads = [0, 0, 0, 0]
                 self.get_logger().info(f"Cambio a estado {self.state}")
 
-        # Ordenes a road_following: direccion esperada en el cruce (hint) y giro ya (cmd)
+        # `hint` anticipa a road_following que lado debe preparar en el cruce;
+        # `turn_cmd` solo solicita iniciar el giro cuando el estado 3 lo requiere.
         hint = 0
         if self.state in (2, 3):
             hint = 1 if self.sign_max == SIGN_LEFT else -1 if self.sign_max in (SIGN_RIGHT, SIGN_STOP) else 0
         self.turn_hint_pub.publish(Int32(data=int(hint)))
         self.turn_cmd_pub.publish(Int32(data=int(turn_cmd)))
-
-        # Pausa remota: fuerza velocidad cero (los estados siguen, pero sin movimiento no hay odom)
-        if self.paused:
-            self.vel_msg.linear.x = 0.0
-            self.vel_msg.angular.z = 0.0
-
-        self.live_push(self.live_dist if self.state == 2 else 0.0, self.live_action if self.state == 2 else False)
 
         # Publish the final velocity command
         self.vel_pub.publish(self.vel_msg)

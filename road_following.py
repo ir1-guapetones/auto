@@ -172,7 +172,7 @@ class RoadFollowingNode(Node):
                 # ESTADO GIRO: termina por odometria al girar turn_target
                 turned = self.turn_int
                 turned_deg = round(math.degrees(turned), 1)
-                # Timeout de seguridad: si odom no refleja el giro (fuente fantasma) no girar eternamente
+                # Timeout de seguridad: si odom no refleja el giro no girar eternamente
                 if turned >= self.turn_target or time.time() - self.turn_start_time > 7.0:
                     self.turning = False
                     self.turn_done = True
